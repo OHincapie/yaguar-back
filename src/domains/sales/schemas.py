@@ -1,15 +1,17 @@
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from src.domains.sales.models import SaleStatus
+from src.shared.types import NonNegative, PositiveQty
 
 
 class SaleLineCreate(BaseModel):
     product_id: str
-    qty: float
-    unit_price: float
-    unit_cost: float
+    qty: PositiveQty
+    unit_price: NonNegative  # 0 is a gift line, on purpose
+    unit_cost: NonNegative
 
 
 class SaleLineRead(BaseModel):
@@ -32,7 +34,7 @@ class PaymentLine(BaseModel):
     # can't reliably reproduce; with one payment method the amount is
     # redundant information anyway. Split payments always need explicit
     # amounts — there's no way to infer how the caller wanted them divided.
-    amount: float | None = None
+    amount: NonNegative | None = None
 
 
 class SaleCreate(BaseModel):
@@ -40,8 +42,8 @@ class SaleCreate(BaseModel):
     # the rule that this can't be combined with a credit payment method.
     customer_id: str | None = None
     payments: list[PaymentLine]
-    notes: str | None = None
-    lines: list[SaleLineCreate] = []
+    notes: str | None = Field(default=None, max_length=500)
+    lines: list[SaleLineCreate] = Field(min_length=1)
     # Only meaningful for credit sales; ignored otherwise. When omitted on a
     # credit sale, the server fills it in as date + Company.credit_days.
     due_date: datetime | None = None
@@ -53,7 +55,7 @@ class SaleCreate(BaseModel):
     @model_validator(mode="after")
     def _at_least_one_payment(self):
         if not self.payments:
-            raise ValueError("A sale needs at least one payment line")
+            raise ValueError("La venta necesita al menos una forma de pago")
         return self
 
 
@@ -62,15 +64,15 @@ class SaleStatusUpdate(BaseModel):
 
 
 class SaleUpdate(BaseModel):
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=500)
     # When provided, replaces the sale's lines entirely and recalculates
     # subtotal/discount_amount/tax_amount/total from the company's current
     # discount_pct/tax_pct settings — same rule used at creation time.
-    lines: list[SaleLineCreate] | None = None
+    lines: Annotated[list[SaleLineCreate], Field(min_length=1)] | None = None
     # When provided, replaces the sale's payment lines entirely — must sum
     # to the (possibly just-recalculated) total. Optional independently of
     # `lines`: you can correct how a sale was paid without touching items.
-    payments: list[PaymentLine] | None = None
+    payments: Annotated[list[PaymentLine], Field(min_length=1)] | None = None
 
 
 class SaleItemBrief(BaseModel):
@@ -106,8 +108,8 @@ class AbonoCreate(BaseModel):
     # Must be a real (non-credit) active payment method — you can't pay off
     # credit with more credit.
     payment_method_id: str
-    amount: float
-    notes: str | None = None
+    amount: PositiveQty
+    notes: str | None = Field(default=None, max_length=300)
 
 
 class AbonoRead(BaseModel):
@@ -167,10 +169,10 @@ class PaymentMethodRead(BaseModel):
 
 
 class PaymentMethodCreate(BaseModel):
-    name: str
+    name: Annotated[str, Field(min_length=1, max_length=50)]
     is_credit: bool = False
 
 
 class PaymentMethodUpdate(BaseModel):
-    name: str | None = None
+    name: Annotated[str, Field(min_length=1, max_length=50)] | None = None
     is_active: bool | None = None

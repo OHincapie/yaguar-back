@@ -6,6 +6,8 @@ from src.domains.inventory.models import InventoryLevel, InventoryMovement
 from src.domains.products.models import Category, Product, ProductComponent
 from src.domains.purchases.models import PurchaseLine
 from src.domains.sales.models import SaleLine
+from src.domains.suppliers.models import Supplier
+from src.shared.db import count_rows
 from src.shared.middleware.errors import ConflictError
 
 
@@ -33,8 +35,7 @@ class ProductRepository:
         if search:
             query = query.where(Product.name.ilike(f"%{search}%"))
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # Explicit sort: OFFSET/LIMIT without an ORDER BY lets Postgres return
         # rows in any order it likes, so page 2 can repeat or skip rows from
@@ -83,10 +84,13 @@ class ProductRepository:
         await self.session.refresh(product)
         return product
 
-    async def update(self, product: Product) -> Product:
+    async def update(self, product: Product, *, commit: bool = True) -> Product:
         self.session.add(product)
-        await self.session.commit()
-        await self.session.refresh(product)
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(product)
+        else:
+            await self.session.flush()
         return product
 
     async def has_history(self, product: Product) -> bool:
@@ -198,6 +202,31 @@ class ProductRepository:
             )
         )
         return result.all()
+
+    async def get_all_components(self, company_id: str) -> dict[str, list[ProductComponent]]:
+        """Components of every kit, keyed by kit — one query instead of one
+        per kit when deriving the stock of a whole list."""
+        result = await self.session.exec(  # type: ignore
+            select(ProductComponent).where(ProductComponent.company_id == company_id)
+        )
+        grouped: dict[str, list[ProductComponent]] = {}
+        for row in result.all():
+            grouped.setdefault(row.bundle_product_id, []).append(row)
+        return grouped
+
+    async def get_by_ids(self, company_id: str, ids: list[str]) -> dict[str, Product]:
+        if not ids:
+            return {}
+        result = await self.session.exec(  # type: ignore
+            select(Product).where(Product.company_id == company_id, Product.id.in_(ids))  # type: ignore[attr-defined]
+        )
+        return {p.id: p for p in result.all()}
+
+    async def supplier_exists(self, company_id: str, supplier_id: str) -> bool:
+        result = await self.session.exec(  # type: ignore
+            select(Supplier.id).where(Supplier.company_id == company_id, Supplier.id == supplier_id)
+        )
+        return result.first() is not None
 
     async def replace_components(
         self, company_id: str, bundle_product_id: str, items: list[tuple[str, float]]

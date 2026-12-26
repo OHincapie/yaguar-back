@@ -1,4 +1,10 @@
-from pydantic import BaseModel
+from typing import Annotated
+
+from pydantic import BaseModel, Field, StringConstraints
+
+from src.shared.types import NonNegative, PositiveQty
+
+ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
 class CategoryCreate(BaseModel):
@@ -43,7 +49,7 @@ class DeleteCategoryResult(BaseModel):
 
 class ProductComponentItem(BaseModel):
     component_product_id: str
-    qty: float
+    qty: PositiveQty
 
 
 class ProductComponentRead(BaseModel):
@@ -61,21 +67,21 @@ class ProductCreate(BaseModel):
     # Optional: when omitted the service derives one from the name
     # (MELE001, MELE002, ...), so a shop with no coding scheme of its own
     # doesn't have to invent one on the most-used form in the app.
-    sku: str | None = None
-    name: str
+    sku: str | None = Field(default=None, max_length=50)
+    name: ProductName
     category_id: str
-    price: float
-    cost: float
+    price: NonNegative
+    cost: NonNegative
     supplier_id: str | None = None
     unit: str = "und"
     components: list[ProductComponentItem] | None = None
 
 
 class ProductUpdate(BaseModel):
-    name: str | None = None
+    name: ProductName | None = None
     category_id: str | None = None
-    price: float | None = None
-    cost: float | None = None
+    price: NonNegative | None = None
+    cost: NonNegative | None = None
     supplier_id: str | None = None
     unit: str | None = None
 

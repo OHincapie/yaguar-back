@@ -5,6 +5,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.accounts.models import Company
 from src.domains.agents.models import AGENT_KEYS, AgentAlert, AgentConfig, PendingAgentTrigger
+from src.shared.db import count_rows
 
 
 class AgentRepository:
@@ -61,6 +62,11 @@ class AgentRepository:
         result = await self.session.exec(query.order_by(AgentAlert.created_at.desc()))  # type: ignore
         return result.all()
 
+    async def count_alerts(self, company_id: str, status: str) -> int:
+        return await count_rows(
+            self.session, select(AgentAlert.id).where(AgentAlert.company_id == company_id, AgentAlert.status == status)
+        )
+
     async def update_alert(self, alert: AgentAlert) -> AgentAlert:
         self.session.add(alert)
         await self.session.commit()
@@ -78,41 +84,22 @@ class AgentRepository:
             await self.session.flush()
         return trigger
 
-    async def get_company_unprocessed_triggers(self, company_id: str) -> list[PendingAgentTrigger]:
-        """Every unprocessed breadcrumb for one company, any agent — the
-        opportunistic drain reads these on Agentes page load."""
+    async def claim_triggers(self, company_id: str) -> list[PendingAgentTrigger]:
+        """Takes every unprocessed breadcrumb of the company and marks it
+        processed in the same transaction. Two tabs asking at once don't get
+        the same ones (SKIP LOCKED), so nothing is proposed twice."""
         result = await self.session.exec(  # type: ignore
-            select(PendingAgentTrigger).where(
+            select(PendingAgentTrigger)
+            .where(
                 PendingAgentTrigger.company_id == company_id,
                 PendingAgentTrigger.processed_at.is_(None),  # type: ignore
             )
+            .with_for_update(skip_locked=True)
         )
-        return result.all()
-
-    async def get_unprocessed_triggers(self, company_id: str, agent_key: str) -> list[PendingAgentTrigger]:
-        result = await self.session.exec(  # type: ignore
-            select(PendingAgentTrigger).where(
-                PendingAgentTrigger.company_id == company_id,
-                PendingAgentTrigger.agent_key == agent_key,
-                PendingAgentTrigger.processed_at.is_(None),  # type: ignore
-            )
-        )
-        return result.all()
-
-    async def get_companies_with_pending_triggers(self) -> list[tuple[str, str]]:
-        """Distinct (company_id, agent_key) pairs that have at least one
-        unprocessed trigger, so the sweep only wakes up agents with
-        something new to react to."""
-        result = await self.session.exec(  # type: ignore
-            select(PendingAgentTrigger.company_id, PendingAgentTrigger.agent_key)
-            .where(PendingAgentTrigger.processed_at.is_(None))  # type: ignore
-            .distinct()
-        )
-        return result.all()
-
-    async def mark_triggers_processed(self, triggers: list[PendingAgentTrigger]) -> None:
+        triggers = list(result.all())
         now = datetime.now(timezone.utc)
         for trigger in triggers:
             trigger.processed_at = now
             self.session.add(trigger)
         await self.session.commit()
+        return triggers

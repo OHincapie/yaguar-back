@@ -4,6 +4,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.ledger.models import LedgerCategory, LedgerEntry
+from src.shared.db import count_rows
 
 
 class LedgerRepository:
@@ -27,8 +28,7 @@ class LedgerRepository:
         if to_date:
             query = query.where(LedgerEntry.date <= to_date)
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # id breaks date ties — see the same note in the sales repository.
         result = await self.session.exec(query.order_by(LedgerEntry.date.desc(), LedgerEntry.id).offset(offset).limit(limit))  # type: ignore
@@ -46,8 +46,7 @@ class LedgerRepository:
         query = select(LedgerEntry).where(
             LedgerEntry.company_id == company_id, LedgerEntry.account_id.is_not(None)
         )
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
         result = await self.session.exec(query.order_by(LedgerEntry.date.desc(), LedgerEntry.id).offset(offset).limit(limit))  # type: ignore
         return result.all(), total
 
@@ -70,12 +69,18 @@ class LedgerRepository:
         )
         return result.first()
 
-    async def update(self, entry: LedgerEntry) -> LedgerEntry:
+    async def update(self, entry: LedgerEntry, *, commit: bool = True) -> LedgerEntry:
         self.session.add(entry)
-        await self.session.commit()
-        await self.session.refresh(entry)
+        if commit:
+            await self.session.commit()
+            await self.session.refresh(entry)
+        else:
+            await self.session.flush()
         return entry
 
-    async def delete(self, entry: LedgerEntry) -> None:
+    async def delete(self, entry: LedgerEntry, *, commit: bool = True) -> None:
         await self.session.delete(entry)
-        await self.session.commit()
+        if commit:
+            await self.session.commit()
+        else:
+            await self.session.flush()

@@ -103,11 +103,9 @@ to more than one company.
 
 `CompanyUserUpdate.password` (added 2026-07-09) lets an owner/admin reset another
 user's password directly through `PUT /auth/users/{id}` — the only account-recovery
-path that exists, since there's no "forgot password" flow either. Because
-`password_hash` lives on the shared `User` row, not per `UserCompany` membership,
-resetting it from one company's Equipo screen changes that person's password
-everywhere, including any other company they belong to — worth knowing if the
-multi-company-membership case ever comes up in a support conversation.
+path that exists, since there's no "forgot password" flow either. `password_hash` lives on
+the shared `User` row, not per `UserCompany` membership, so it's refused for someone who
+also belongs to another company (see Hardening below): they change it themselves.
 
 **Forced password change (added 2026-07-09)**: `User.must_change_password` is set
 `True` whenever someone *other* than the user picked their current password — on
@@ -121,6 +119,18 @@ current password even though the caller is already authenticated via JWT (a leak
 captured session token shouldn't be enough on its own to silently rotate someone's
 password). This endpoint doubles as a normal "change my password" action too, not just
 the forced flow — nothing gates it behind the flag being set.
+
+**Hardening (added 2026-12-26)**, each with its test in `test_accounts.py`:
+- Name, password and active flag belong to the person: `PUT /auth/users/{id}` changes them
+  only when this is their only company. Before, anyone could add a stranger's email to
+  their own company, reset that password and enter the stranger's business.
+- Only an owner can touch an owner, and the last active owner can't be removed.
+- Tokens carry a stamp of the password (`pwd`): changing or resetting it closes the other
+  sessions. `POST /auth/change-password` returns a new token for the current one. A
+  deactivated user gets a 401 right away.
+- In production the app refuses to start with the default `JWT_SECRET`, and the cron
+  endpoint is closed until `CRON_SECRET` is set.
+- New passwords need 8 characters; existing shorter ones keep working.
 
 ## Product kits/bundles
 
@@ -190,7 +200,8 @@ denormalized *display* string (e.g. `"Efectivo + Transferencia"`), recomputed fr
 payment lines on every create/update — not the source of truth, just a convenience so
 listing sales doesn't need a join every time.
 
-**Dormant fields worth knowing about, so nobody's surprised nothing reacts to them**:
+**Dormant fields worth knowing about** (outdated for `saldo` and `due_date`, see Cartera below;
+`ltv`/`orders` are still unused columns, but `GET /customers` now answers them from the sales):
 `Customer.saldo`/`ltv`/`orders` and `Sale.due_date` are all columns that exist in the
 schema but that no business logic reads or writes anywhere — they're either seed data
 or reserved for a not-yet-built feature (accounts receivable, Mara the collections
@@ -291,17 +302,21 @@ audit — added 2026-07-17). All five have real detectors wired in
   the SDK actually configured, so an unconfigured provider's missing package doesn't
   break startup).
 
+**Work left by a business action** (e.g. a cost change on receiving a purchase) goes to
+`pending_agent_triggers` and is processed by `POST /agents/drain`, which the frontend calls
+in the background once the page is up. `GET /agents/alerts` used to do it on the way, so
+opening a screen could wait for an LLM; now it only reads. `GET /agents/alerts/count` is the
+cheap one for badges.
+
+**Imports**: LangGraph/LangChain are imported inside the functions that use them. They
+take around half a second, paid on every cold start by requests that have nothing to do
+with agents. A test fails if `src.app` loads them again.
+
 **Trigger**: `GET /api/agents/sweep-all` behind Vercel's automatic `CRON_SECRET` →
 `Authorization: Bearer` convention (not a custom header — that's a platform convention,
 not ours). Wired to run daily in `vercel.json` (Hobby plan only allows daily cron;
 tighten the schedule if the plan changes). `POST /api/agents/sweep` is the per-company
 manual trigger the frontend's "Revisar ahora" button calls.
-
-`pending_agent_triggers` exists in the schema (a lightweight event queue — a business
-action can drop a breadcrumb instead of waiting on an LLM call mid-request) but
-**nothing consumes it yet** — only the periodic full sweep runs detection today. The
-purchase-receive cost-sync is the one place that already writes to it (for the
-not-yet-built margins agent).
 
 Adding a new agent = a detector function + a system prompt entry in
 `prompts.AGENT_SYSTEM_PROMPTS` + a case in `graph.build_proposal()`/`actions.py`. The
@@ -364,7 +379,7 @@ normal user, 200 with company/user/message_count once superadmin) before shippin
 
 ## Migrations
 
-Alembic migrations exist under `alembic/versions/` (`0001` through `0006`), but in
+Alembic migrations exist under `alembic/versions/` (`0001` through `0015`), but in
 practice most schema changes this project has made were **applied directly against
 Neon via the Neon MCP tools** (`mcp__Neon__run_sql`) during the session, then written
 up as an Alembic migration file afterward purely for history/documentation — not run
@@ -373,15 +388,64 @@ through `alembic upgrade` against the live DB. If you add a migration file, also
 change by hand the same way. Migration `0003`'s `downgrade()` raises
 `NotImplementedError` — the multi-tenant migration was never meant to be reversible.
 
+`0015_indexes` only adds indexes (company + date on sales, ledger, etc.). The code works
+without them; they're what keeps lists and the dashboard fast as history grows.
+
 ## Testing
 
-No automated test suite exists (`tests/` referenced in `pyproject.toml`'s dev deps but
-empty/absent) despite real business logic now running (kits, multi-tenant isolation,
-checkout, agent approval flow). Everything so far has been verified with `curl` against
-the live production deployment plus direct Neon queries for setup/cleanup — see any
-recent commit message in this repo's history for the pattern (create test data via the
-real API, verify, clean up via Neon MCP afterward). Worth building real tests before
-this gets much bigger.
+`tests/` runs the real API (through ASGI) against a real Postgres, because what has
+broken here is transactions, locks and tenant filters, which mocks don't catch:
+
+```
+createdb yaguar_test
+TEST_DATABASE_URL=postgresql+asyncpg://postgres@127.0.0.1:5432/yaguar_test uv run pytest -q
+```
+
+The tables of that database are dropped and recreated, so `conftest.py` refuses any
+name that doesn't end in `_test`. Never point it at Neon. `tests/integration/conftest.py`
+gives two fixtures, `shop` and `other_shop` (a registered company with one product,
+customer and supplier each); cross-company checks need both. mypy reports ~80 errors that
+come from SQLModel's typing of columns, not from real bugs.
+
+## Atomicity, locks and codes (added 2026-12-26)
+
+Creating, editing or deleting a sale, receiving a purchase and registering an abono each
+run in **one transaction with one commit at the end**. They used to commit along the way,
+so an edit that failed halfway (say, not enough stock) left stock already given back. When
+you add a step, pass `commit=False` down to repositories and commit once in the service.
+
+- `shared/db.py`: `lock_company` / `lock_key` are Postgres advisory locks held until the
+  transaction ends. They serialize what must not interleave for a company: next code,
+  stock deduction, abonos.
+- Codes are `max + 1` under that lock, not `count + 1`: with `count`, deleting a record
+  made the next code collide with an existing one.
+- `PUT /purchases/{code}/status` can't move to or from `recibido`. Only `/receive` can,
+  because that's what adds the stock; doing it by status skipped or repeated it.
+- A sale can't be set to `cancelado` by hand: it wouldn't return the stock. Delete it.
+- Editing the lines of a sale paid with several methods needs the new `payments` when the
+  total changes. Payments of a sale with abonos can't be replaced.
+- Amounts are rounded to the cent by `money()`, and written for people by `pesos()`
+  ($1.234.567), both in `shared/types.py`. Request schemas use its `PositiveQty`,
+  `NonNegative`, `Percentage`... types, which also reject NaN and infinity.
+
+## Time and timezones (added 2026-12-26)
+
+Dates are stored in UTC and always were; what was wrong was grouping and showing them as if
+UTC were the user's day, so a 8 p.m. sale in Bogotá counted for tomorrow. Any endpoint that
+speaks of days takes `tz` (IANA name, default `America/Bogota`, an unknown one falls back to
+it) and uses `shared/timezone.py`. Expenses have a day but no time: they're stored at noon
+UTC (`calendar_noon`) so that day is the same one across the Americas and Europe.
+
+## Dashboard overview (added 2026-12-26)
+
+`GET /dashboard/overview?from&to&tz` answers the whole screen in one request: totals,
+previous period, series, breakdowns and a `snapshot` that ignores the period (stock,
+receivables). `periods.py` holds the rules: granularity by length (hour/day/week/month) and
+what a period is compared with. While a period is still running it's compared **up to the
+same time** of the previous one (`previous_partial`); against the whole of yesterday, every
+morning looked like a collapse. `net_profit` = sales − discount − cost of what was sold −
+expenses; purchases aren't subtracted because they become stock. `/kpis` and `/charts`
+remain for the chat and older clients.
 
 ## Deployment
 

@@ -9,7 +9,7 @@ from src.domains.expenses.schemas import (
     GastoRead,
     GastoUpdate,
 )
-from src.domains.ledger.models import LedgerCategory, LedgerEntry, LedgerType
+from src.domains.ledger.models import LedgerCategory, LedgerEntry, LedgerType, calendar_noon
 from src.domains.ledger.repository import LedgerRepository
 from src.shared.middleware.errors import BusinessError, ConflictError, NotFoundError
 
@@ -76,7 +76,8 @@ class ExpenseService:
         account = accounts.get(entry.account_id) if entry.account_id else None
         return GastoRead(
             id=entry.id,
-            date=entry.date,
+            # Read-side only: what is stored stays as it was.
+            date=calendar_noon(entry.date),
             concept=entry.concept,
             amount=entry.debit,
             account_id=entry.account_id,
@@ -100,7 +101,7 @@ class ExpenseService:
 
         entry = LedgerEntry(
             company_id=company_id,
-            date=data.date or datetime.now(timezone.utc),
+            date=calendar_noon(data.date) if data.date else datetime.now(timezone.utc),
             concept=data.concept.strip() or account.name,
             category=LedgerCategory.GASTOS,
             debit=round(data.amount, 2),
@@ -126,7 +127,7 @@ class ExpenseService:
                 raise BusinessError("Cuenta de gasto desconocida o inactiva")
             entry.account_id = account.id
         if data.date is not None:
-            entry.date = data.date
+            entry.date = calendar_noon(data.date)
         entry = await self.ledger_repo.update(entry)
         accounts = {a.id: a for a in await self.account_repo.get_all(company_id)}
         return await self._to_read(entry, accounts)

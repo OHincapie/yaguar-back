@@ -21,7 +21,7 @@ class SupplierService:
     async def create_supplier(self, company_id: str, data: SupplierCreate) -> Supplier:
         existing = await self.repo.get_by_code(company_id, data.code)
         if existing:
-            raise ConflictError(f"Supplier '{data.code}' already exists")
+            raise ConflictError(f"Ya existe un proveedor con el código '{data.code}'")
         supplier = Supplier(company_id=company_id, **data.model_dump())
         return await self.repo.create(supplier)
 

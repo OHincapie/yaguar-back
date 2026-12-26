@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 
 from src.domains.customers.models import CustomerStatus, CustomerType
+from src.shared.types import NonNegative
 
 
 class CustomerCreate(BaseModel):
@@ -9,7 +10,7 @@ class CustomerCreate(BaseModel):
     type: CustomerType
     city: str
     status: CustomerStatus = CustomerStatus.ACTIVO
-    saldo: float = 0.0
+    saldo: NonNegative = 0.0
 
 
 class CustomerUpdate(BaseModel):
@@ -17,7 +18,7 @@ class CustomerUpdate(BaseModel):
     type: CustomerType | None = None
     city: str | None = None
     status: CustomerStatus | None = None
-    saldo: float | None = None
+    saldo: NonNegative | None = None
 
 
 class CustomerRead(BaseModel):

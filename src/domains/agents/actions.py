@@ -62,7 +62,10 @@ async def _mark_sale_overdue(company_id: str, args: dict[str, Any], session: Asy
     repo = SaleRepository(session)
     sale = await repo.get_by_code(company_id, args["sale_code"])
     if not sale:
-        raise ValueError(f"Sale not found: {args['sale_code']!r}")
+        raise ValueError(f"La venta {args['sale_code']} ya no existe")
+    if sale.status != SaleStatus.PENDIENTE:
+        # The customer may have paid while the alert was waiting.
+        raise ValueError(f"La venta {sale.code} ya no está pendiente (está en estado {sale.status})")
     sale.status = SaleStatus.VENCIDO
     sale = await repo.update(sale)
     return {"sale_code": sale.code, "status": sale.status}

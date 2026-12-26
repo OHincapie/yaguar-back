@@ -71,13 +71,9 @@ class _InventoryService:
     def __init__(self, state: _CheckoutState):
         self.state = state
 
-    async def apply_sale(self, company_id: str, product_id: str, qty: float, sale_id: str, *, commit: bool = True):
-        if commit:
-            self.state.stock -= qty
-            stock = self.state.stock
-        else:
-            self.state.staged_stock_delta -= qty
-            stock = self.state.stock + self.state.staged_stock_delta
+    async def apply_sale(self, company_id: str, product_id: str, qty: float, sale_id: str):
+        self.state.staged_stock_delta -= qty
+        stock = self.state.stock + self.state.staged_stock_delta
         return SimpleNamespace(stock_qty=stock, min_stock=0.0, product_id=product_id)
 
 
@@ -182,7 +178,7 @@ async def test_sale_code_integrity_error_becomes_conflict_and_rolls_back():
     )
     service, state = _build_service(commit_error=database_error)
 
-    with pytest.raises(ConflictError, match="Sale code already exists"):
+    with pytest.raises(ConflictError, match="ya estaba en uso"):
         await service.create_sale(COMPANY_ID, _sale_payload())
 
     assert state.rollback_count == 1

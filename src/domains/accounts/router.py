@@ -21,7 +21,6 @@ from src.domains.accounts.schemas import (
 from src.domains.accounts.service import AccountsService
 from src.shared.database import get_session
 from src.shared.middleware.auth import CurrentUser, require_owner_or_admin
-from src.shared.types import MessageResponse
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -57,14 +56,16 @@ async def me(current_user: CurrentUser, service: Annotated[AccountsService, Depe
     )
 
 
-@router.post("/change-password", response_model=MessageResponse)
+@router.post("/change-password", response_model=TokenResponse)
 async def change_password(
     current_user: CurrentUser,
     data: ChangePasswordRequest,
     service: Annotated[AccountsService, Depends(get_service)],
 ):
-    await service.change_password(current_user.user_id, data)
-    return MessageResponse(message="Password updated")
+    # Changing the password ends every session opened with the old one, this
+    # one included — the fresh token is what keeps the caller logged in.
+    token = await service.change_password(current_user.user_id, current_user.company_id, data)
+    return TokenResponse(access_token=token)
 
 
 @router.get("/companies", response_model=list[CompanyRead])
@@ -97,7 +98,7 @@ async def update_settings(
     data: CompanySettingsUpdate,
     service: Annotated[AccountsService, Depends(get_service)],
 ):
-    return await service.update_settings(current_user.company_id, data.model_dump(exclude_unset=True))
+    return await service.update_settings(current_user.company_id, data.model_dump(exclude_none=True))
 
 
 def _to_user_read(membership, user) -> CompanyUserRead:
@@ -128,7 +129,7 @@ async def create_user(
     data: CompanyUserCreate,
     service: Annotated[AccountsService, Depends(get_service)],
 ):
-    membership, user = await service.create_company_user(current_user.company_id, data)
+    membership, user = await service.create_company_user(current_user.company_id, data, actor_role=current_user.role)
     return _to_user_read(membership, user)
 
 
@@ -139,7 +140,9 @@ async def update_user(
     data: CompanyUserUpdate,
     service: Annotated[AccountsService, Depends(get_service)],
 ):
-    membership, user = await service.update_company_user(current_user.company_id, user_id, data)
+    membership, user = await service.update_company_user(
+        current_user.company_id, user_id, data, actor_role=current_user.role
+    )
     return _to_user_read(membership, user)
 
 
@@ -149,5 +152,5 @@ async def remove_user(
     user_id: str,
     service: Annotated[AccountsService, Depends(get_service)],
 ):
-    await service.remove_company_user(current_user.company_id, user_id)
+    await service.remove_company_user(current_user.company_id, user_id, actor_role=current_user.role)
     return {"message": "User removed"}

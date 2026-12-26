@@ -3,6 +3,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.chat.models import ChatConversation, ChatMessage
+from src.shared.middleware.errors import ForbiddenError
 
 
 class ChatRepository:
@@ -37,19 +38,22 @@ class ChatRepository:
         )
         return list(result.all())
 
-    async def get_message(self, message_id: str) -> ChatMessage | None:
-        result = await self.session.exec(  # type: ignore
-            select(ChatMessage).where(ChatMessage.id == message_id)
-        )
-        return result.first()
-
     async def upsert_messages(self, conversation_id: str, rows: list[dict]) -> None:
         """rows: [{id, role, parts, seq}] — updates existing rows by id
         (parts/seq) and inserts new ones, so re-saving the whole conversation
-        each turn is idempotent."""
+        each turn is idempotent. Every known message is loaded in one query:
+        a lookup per message made long conversations slower on each turn."""
+        result = await self.session.exec(  # type: ignore
+            select(ChatMessage).where(ChatMessage.id.in_([row["id"] for row in rows]))  # type: ignore[attr-defined]
+        )
+        known = {message.id: message for message in result.all()}
         for row in rows:
-            existing = await self.get_message(row["id"])
+            existing = known.get(row["id"])
             if existing:
+                if existing.conversation_id != conversation_id:
+                    # Message ids come from the client; one that belongs to a
+                    # different conversation must not be rewritten from here.
+                    raise ForbiddenError("Esta conversación es de otra persona")
                 existing.parts = row["parts"]
                 existing.role = row["role"]
                 existing.seq = row["seq"]

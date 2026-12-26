@@ -1,11 +1,12 @@
 from datetime import datetime
 
-from sqlalchemy import Integer, cast, text
+from sqlalchemy import Integer, cast
 from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.products.models import Product
 from src.domains.sales.models import PaymentMethodConfig, Sale, SaleAbono, SaleLine, SalePayment, SaleStatus
+from src.shared.db import count_rows, lock_company
 
 
 class SaleRepository:
@@ -49,8 +50,7 @@ class SaleRepository:
         if to_date:
             query = query.where(Sale.date <= to_date)
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # id breaks date ties: several sales share a date routinely, and without
         # a tiebreaker their relative order is free to change between the
@@ -76,6 +76,9 @@ class SaleRepository:
         )
         return int(result.one())
 
+    async def lock(self, company_id: str) -> None:
+        await lock_company(self.session, company_id)
+
     async def reserve_next_code(self, company_id: str) -> str:
         """Reserve the next human-facing sale code for one company.
 
@@ -84,21 +87,18 @@ class SaleRepository:
         maximum is used instead of row count so deleting a sale cannot make an
         existing code available for accidental reuse.
         """
-        await self.session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:company_id, 0))"),
-            {"company_id": company_id},
-        )
+        await self.lock(company_id)
         result = await self.session.exec(  # type: ignore
             select(func.max(cast(func.substring(Sale.code, 3), Integer))).where(
                 Sale.company_id == company_id,
-                Sale.code.like("V-%"),  # type: ignore[attr-defined]
+                Sale.code.op("~")(r"^V-\d+$"),  # type: ignore[attr-defined]
             )
         )
         highest = result.one()
         return f"V-{int(highest or 0) + 1:05d}"
 
     async def get_lines(self, sale_id: str) -> list[SaleLine]:
-        result = await self.session.exec(select(SaleLine).where(SaleLine.sale_id == sale_id))  # type: ignore
+        result = await self.session.exec(select(SaleLine).where(SaleLine.sale_id == sale_id).order_by(SaleLine.id))  # type: ignore
         return result.all()
 
     async def create(
@@ -134,31 +134,24 @@ class SaleRepository:
         await self.session.refresh(sale)
         return sale
 
-    async def replace_lines(self, sale_id: str, lines: list[SaleLine]) -> list[SaleLine]:
-        existing = await self.get_lines(sale_id)
-        for line in existing:
+    # The writes below only stage their change. They are steps of an edit, a
+    # payment or a deletion, and SaleService commits all of it at once.
+
+    async def replace_lines(self, sale_id: str, lines: list[SaleLine]) -> None:
+        for line in await self.get_lines(sale_id):
             await self.session.delete(line)
-        for line in lines:
-            self.session.add(line)
-        await self.session.commit()
-        for line in lines:
-            await self.session.refresh(line)
-        return lines
+        self.session.add_all(lines)
+        await self.session.flush()
 
     async def get_payments(self, sale_id: str) -> list[SalePayment]:
-        result = await self.session.exec(select(SalePayment).where(SalePayment.sale_id == sale_id))  # type: ignore
+        result = await self.session.exec(select(SalePayment).where(SalePayment.sale_id == sale_id).order_by(SalePayment.id))  # type: ignore
         return result.all()
 
-    async def replace_payments(self, sale_id: str, payments: list[SalePayment]) -> list[SalePayment]:
-        existing = await self.get_payments(sale_id)
-        for payment in existing:
+    async def replace_payments(self, sale_id: str, payments: list[SalePayment]) -> None:
+        for payment in await self.get_payments(sale_id):
             await self.session.delete(payment)
-        for payment in payments:
-            self.session.add(payment)
-        await self.session.commit()
-        for payment in payments:
-            await self.session.refresh(payment)
-        return payments
+        self.session.add_all(payments)
+        await self.session.flush()
 
     async def get_abonos(self, sale_id: str) -> list[SaleAbono]:
         result = await self.session.exec(  # type: ignore
@@ -168,14 +161,13 @@ class SaleRepository:
 
     async def add_abono(self, abono: SaleAbono) -> SaleAbono:
         self.session.add(abono)
-        await self.session.commit()
-        await self.session.refresh(abono)
+        await self.session.flush()
         return abono
 
     async def delete_abonos(self, sale_id: str) -> None:
         for abono in await self.get_abonos(sale_id):
             await self.session.delete(abono)
-        await self.session.commit()
+        await self.session.flush()
 
     async def get_open_credit_sales(self, company_id: str) -> list[Sale]:
         """Every sale still waiting to be collected. Only credit sales can
@@ -244,7 +236,7 @@ class PaymentMethodRepository:
         await self.session.refresh(method)
         return method
 
-    async def seed_defaults(self, company_id: str) -> list[PaymentMethodConfig]:
+    async def seed_defaults(self, company_id: str, *, commit: bool = True) -> list[PaymentMethodConfig]:
         """Called once when a company is created. Matches the four values
         the old hardcoded PaymentMethod enum used to have — existing
         behavior, just no longer hardcoded."""
@@ -256,6 +248,9 @@ class PaymentMethodRepository:
         ]
         for m in defaults:
             self.session.add(m)
+        if not commit:
+            await self.session.flush()
+            return defaults
         await self.session.commit()
         for m in defaults:
             await self.session.refresh(m)

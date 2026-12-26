@@ -1,7 +1,8 @@
 from src.domains.customers.models import Customer
 from src.domains.customers.repository import CustomerRepository
-from src.domains.customers.schemas import CustomerCreate, CustomerUpdate
+from src.domains.customers.schemas import CustomerCreate, CustomerRead, CustomerUpdate
 from src.shared.middleware.errors import ConflictError, NotFoundError
+from src.shared.types import money
 
 
 class CustomerService:
@@ -10,7 +11,17 @@ class CustomerService:
 
     async def list_customers(self, company_id: str, type, status, city: str | None, page: int, page_size: int):
         offset = (page - 1) * page_size
-        return await self.repo.get_all(company_id, type=type, status=status, city=city, offset=offset, limit=page_size)
+        customers, total = await self.repo.get_all(
+            company_id, type=type, status=status, city=city, offset=offset, limit=page_size
+        )
+        # `orders` and `ltv` are columns nothing ever updated, so they're read
+        # from the sales themselves. On a copy: the stored values stay put.
+        bought = await self.repo.purchases_by_customer(company_id, [c.id for c in customers])
+        rows = []
+        for customer in customers:
+            count, amount = bought.get(customer.id, (0, 0.0))
+            rows.append(CustomerRead.model_validate(customer).model_copy(update={"orders": count, "ltv": money(amount)}))
+        return rows, total
 
     async def get_customer(self, company_id: str, code: str) -> Customer:
         customer = await self.repo.get_by_code(company_id, code)
@@ -21,7 +32,7 @@ class CustomerService:
     async def create_customer(self, company_id: str, data: CustomerCreate) -> Customer:
         existing = await self.repo.get_by_code(company_id, data.code)
         if existing:
-            raise ConflictError(f"Customer '{data.code}' already exists")
+            raise ConflictError(f"Ya existe un cliente con el código '{data.code}'")
         customer = Customer(company_id=company_id, **data.model_dump())
         return await self.repo.create(customer)
 

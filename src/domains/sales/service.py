@@ -27,6 +27,7 @@ from src.domains.sales.schemas import (
     SaleUpdate,
 )
 from src.shared.middleware.errors import BusinessError, ConflictError, NotFoundError
+from src.shared.types import money, pesos
 
 # Statuses that mean "this credit sale is still waiting to be collected".
 # VENCIDO is never set automatically (overdue is computed at read time from
@@ -54,10 +55,10 @@ class SaleService:
         self.agent_repo = agent_repo
 
     async def _adjust_saldo(
-        self, company_id: str, customer_id: str | None, delta: float, *, commit: bool = True
+        self, company_id: str, customer_id: str | None, delta: float
     ) -> None:
-        """Keeps Customer.saldo (outstanding receivable) in sync. No-op for
-        walk-in sales and near-zero deltas. Clamps at 0 from below so a
+        """Stages the change to Customer.saldo (outstanding receivable). No-op
+        for walk-in sales and near-zero deltas. Clamps at 0 from below so a
         legacy/seeded saldo that never matched real sales can't go negative."""
         if customer_id is None or abs(delta) < 0.005:
             return
@@ -65,7 +66,7 @@ class SaleService:
         if customer is None:
             return
         customer.saldo = round(max(0.0, customer.saldo + delta), 2)
-        await self.customer_repo.update(customer, commit=commit)
+        await self.customer_repo.update(customer, commit=False)
 
     async def _abonado(self, sale_id: str) -> float:
         return round(sum(a.amount for a in await self.repo.get_abonos(sale_id)), 2)
@@ -111,10 +112,10 @@ class SaleService:
         so a sale never silently drifts from what checkout would compute today."""
         company = await self.accounts_repo.get_company(company_id)
         assert company is not None
-        subtotal = sum(line.qty * line.unit_price for line in lines)
-        discount_amount = subtotal * (company.discount_pct / 100) if company.discount_enabled else 0.0
-        tax_amount = (subtotal - discount_amount) * (company.tax_pct / 100) if company.tax_enabled else 0.0
-        total = subtotal - discount_amount + tax_amount
+        subtotal = money(sum(line.qty * line.unit_price for line in lines))
+        discount_amount = money(subtotal * (company.discount_pct / 100)) if company.discount_enabled else 0.0
+        tax_amount = money((subtotal - discount_amount) * (company.tax_pct / 100)) if company.tax_enabled else 0.0
+        total = money(subtotal - discount_amount + tax_amount)
         return subtotal, discount_amount, tax_amount, total
 
     async def _resolve_payments(
@@ -147,17 +148,23 @@ class SaleService:
         for p in payments:
             method = methods_by_id.get(p.payment_method_id)
             if not method or not method.is_active:
-                raise BusinessError(f"Unknown or inactive payment method: '{p.payment_method_id}'")
+                raise BusinessError("Esa forma de pago no existe o está desactivada")
             if p.amount is None:
-                raise BusinessError("Each payment line needs an explicit amount when the payment is split")
+                raise BusinessError("Cuando el pago se divide, cada forma de pago necesita su monto")
             if p.amount < 0 or (p.amount == 0 and not is_free):
-                raise BusinessError("Each payment line needs a positive amount")
+                raise BusinessError("Cada forma de pago necesita un monto mayor que 0")
+            p.amount = money(p.amount)
             resolved.append(method)
             paid_sum += p.amount
 
-        # Floating point tolerance, not an exact-cents requirement.
-        if abs(paid_sum - total) > 0.01:
-            raise BusinessError(f"Payments must add up to the total ({total:.2f}), got {paid_sum:.2f}")
+        # A cent per line of tolerance: callers compute the total on their own
+        # and may round differently. The leftover goes to the last line so what
+        # is stored always adds up exactly.
+        gap = money(total - paid_sum)
+        if abs(gap) > 0.01 * max(1, len(payments)):
+            raise BusinessError(f"Los pagos deben sumar el total ({pesos(total)}) y suman {pesos(paid_sum)}")
+        if gap:
+            payments[-1].amount = money((payments[-1].amount or 0) + gap)
 
         # A free sale is always settled — nothing to owe, so credit rules
         # don't apply (a "free credit" line would create a bogus receivable).
@@ -169,9 +176,9 @@ class SaleService:
             # supported (Customer.saldo isn't wired to anything yet, so
             # there's nowhere for a partial credit balance to live).
             if len(payments) > 1:
-                raise BusinessError("A credit payment can't be combined with other payment methods")
+                raise BusinessError("El crédito no se puede combinar con otras formas de pago")
             if customer_id is None:
-                raise BusinessError("A walk-in sale (no customer) can't be paid on credit")
+                raise BusinessError("Para vender a crédito tienes que elegir un cliente")
 
         status = SaleStatus.PAGADO if is_free else (SaleStatus.PENDIENTE if credit_methods else SaleStatus.PAGADO)
         # dict.fromkeys instead of set(): de-dupes repeated methods while
@@ -186,6 +193,11 @@ class SaleService:
             # human-facing code.
             code = await self.repo.reserve_next_code(company_id)
 
+            # The id comes from the client: without this check a sale could point
+            # at a customer of another company.
+            if data.customer_id is not None and not await self.customer_repo.get_by_id(company_id, data.customer_id):
+                raise BusinessError("Ese cliente no existe")
+
             subtotal, discount_amount, tax_amount, total = await self._compute_amounts(company_id, data.lines)
             _methods, payment_display, status = await self._resolve_payments(
                 company_id, data.payments, total, data.customer_id
@@ -198,9 +210,7 @@ class SaleService:
                 if data.due_date is not None:
                     due_date = data.due_date
                 else:
-                    company = await self.accounts_repo.get_company(company_id)
-                    assert company is not None
-                    due_date = datetime.now(timezone.utc) + timedelta(days=company.credit_days)
+                    due_date = await self._credit_due_date(company_id)
 
             sale = Sale(
                 company_id=company_id,
@@ -236,7 +246,6 @@ class SaleService:
                     product_id=line_data.product_id,
                     qty=line_data.qty,
                     sale_id=sale.id,
-                    commit=False,
                 )
                 if level is not None and level.min_stock and level.stock_qty <= level.min_stock:
                     # level.product_id is the level that actually dropped — for
@@ -267,46 +276,51 @@ class SaleService:
             # credit (flat-book behavior, unchanged); the receivable side lives
             # on Customer.saldo until abonos cover it.
             if sale.status == SaleStatus.PENDIENTE:
-                await self._adjust_saldo(company_id, sale.customer_id, +total, commit=False)
+                await self._adjust_saldo(company_id, sale.customer_id, +total)
             return await self.repo.commit(sale)
         except IntegrityError as exc:
             await self.repo.rollback()
             if "uq_sales_company_code" in str(exc):
-                raise ConflictError("Sale code already exists; please retry the checkout") from exc
+                raise ConflictError("El número de venta ya estaba en uso; intenta de nuevo") from exc
             raise
         except Exception:
             await self.repo.rollback()
             raise
 
     async def register_abono(self, company_id: str, code: str, data: AbonoCreate) -> AbonoResult:
+        # Two abonos at once would both read the same balance and both fit in it.
+        await self.repo.lock(company_id)
         sale = await self.get_sale(company_id, code)
         if sale.status not in OPEN_STATUSES:
-            raise BusinessError(f"Sale {code} isn't pending collection (status: {sale.status})")
+            raise BusinessError(f"La venta {code} no tiene saldo por cobrar (está en estado {sale.status})")
 
         method = await self.payment_method_repo.get_by_id(company_id, data.payment_method_id)
         if not method or not method.is_active:
-            raise BusinessError(f"Unknown or inactive payment method: '{data.payment_method_id}'")
+            raise BusinessError("Esa forma de pago no existe o está desactivada")
         if method.is_credit:
-            raise BusinessError("An abono needs a real payment method — credit can't pay off credit")
-        if data.amount <= 0:
-            raise BusinessError("An abono needs a positive amount")
+            raise BusinessError("Un abono necesita una forma de pago real: el crédito no paga crédito")
+        amount = money(data.amount)
+        if amount <= 0:
+            raise BusinessError("El abono debe ser mayor que 0")
 
         abonado = await self._abonado(sale.id)
-        saldo = round(sale.total - abonado, 2)
-        if data.amount > saldo + 0.01:
-            raise BusinessError(f"Abono ({data.amount:.2f}) exceeds the outstanding balance ({saldo:.2f})")
+        saldo = money(sale.total - abonado)
+        if amount > saldo + 0.01:
+            raise BusinessError(f"El abono ({pesos(amount)}) es mayor que lo que falta por pagar ({pesos(saldo)})")
 
         abono = await self.repo.add_abono(
-            SaleAbono(sale_id=sale.id, payment_method_id=method.id, amount=data.amount, notes=data.notes)
+            SaleAbono(sale_id=sale.id, payment_method_id=method.id, amount=amount, notes=data.notes)
         )
-        await self._adjust_saldo(company_id, sale.customer_id, -data.amount)
 
-        abonado = round(abonado + data.amount, 2)
-        saldo = round(sale.total - abonado, 2)
-        if saldo <= 0.01:
+        abonado = money(abonado + amount)
+        remaining = money(sale.total - abonado)
+        if remaining <= 0.01:
             sale.status = SaleStatus.PAGADO
-            saldo = 0.0
-            sale = await self.repo.update(sale)
+            remaining = 0.0
+        # Whatever this abono took off the balance, including the last stray cent.
+        await self._adjust_saldo(company_id, sale.customer_id, remaining - saldo)
+        saldo = remaining
+        sale = await self.repo.update(sale)
 
         return AbonoResult(
             abono=AbonoRead(
@@ -372,37 +386,60 @@ class SaleService:
         return items
 
     async def update_status(self, company_id: str, code: str, data: SaleStatusUpdate) -> Sale:
+        await self.repo.lock(company_id)
         sale = await self.get_sale(company_id, code)
+        if data.status == sale.status:
+            return sale
+        if data.status == SaleStatus.CANCELADO:
+            # A status alone wouldn't return the stock or correct the ledger.
+            raise BusinessError("Para anular una venta, elimínala: así se devuelve el stock y se corrige el libro")
+        was_open, now_open = sale.status in OPEN_STATUSES, data.status in OPEN_STATUSES
+        if now_open and sale.customer_id is None:
+            raise BusinessError("Una venta sin cliente no puede quedar por cobrar")
         # Manual status flips must keep the customer's receivable in sync —
         # marking an open credit sale "pagado" by hand settles its remaining
         # balance, reopening a paid one puts the uncovered part back.
-        was_open, now_open = sale.status in OPEN_STATUSES, data.status in OPEN_STATUSES
         if was_open != now_open:
-            remaining = round(sale.total - await self._abonado(sale.id), 2)
+            remaining = money(sale.total - await self._abonado(sale.id))
             await self._adjust_saldo(company_id, sale.customer_id, -remaining if was_open else +remaining)
         sale.status = data.status
         return await self.repo.update(sale)
 
+    async def _credit_due_date(self, company_id: str) -> datetime:
+        company = await self.accounts_repo.get_company(company_id)
+        assert company is not None
+        return datetime.now(timezone.utc) + timedelta(days=company.credit_days)
+
     async def update_sale(self, company_id: str, code: str, data: SaleUpdate) -> Sale:
+        """Everything here is staged and committed once at the end: if the new
+        lines don't fit in stock, or the payments don't add up, the sale and
+        the stock stay exactly as they were."""
+        await self.repo.lock(company_id)
         sale = await self.get_sale(company_id, code)
         old_total, old_status = sale.total, sale.status
+        abonado = await self._abonado(sale.id)
 
         if data.notes is not None:
             sale.notes = data.notes
 
         if data.lines is not None:
             old_lines = await self.repo.get_lines(sale.id)
-            for old_line in old_lines:
-                await self.inventory_service.reverse_sale(
-                    company_id=company_id, product_id=old_line.product_id, qty=old_line.qty, sale_id=sale.id
-                )
-
+            await self.inventory_service.reverse_sale(
+                company_id,
+                sale.id,
+                [(line.product_id, line.qty) for line in old_lines],
+                notes="Reversión por edición de venta",
+            )
             for line_data in data.lines:
                 await self.inventory_service.apply_sale(
                     company_id=company_id, product_id=line_data.product_id, qty=line_data.qty, sale_id=sale.id
                 )
 
             subtotal, discount_amount, tax_amount, total = await self._compute_amounts(company_id, data.lines)
+            if total < abonado - 0.01:
+                raise BusinessError(
+                    f"El nuevo total ({pesos(total)}) es menor que lo que el cliente ya abonó ({pesos(abonado)})"
+                )
             sale.subtotal = subtotal
             sale.discount_amount = discount_amount
             sale.tax_amount = tax_amount
@@ -413,67 +450,94 @@ class SaleService:
             ledger_entry = await self.ledger_repo.get_by_reference(company_id, sale.id, "sale")
             if ledger_entry:
                 ledger_entry.credit = sale.total
-                await self.ledger_repo.update(ledger_entry)
+                await self.ledger_repo.update(ledger_entry, commit=False)
 
         if data.payments is not None:
             # Re-arranging how a sale was paid after abonos were registered
             # against it would leave saldo/abonado in a state nobody can
             # reason about — settle or delete the abonos story first.
-            if await self.repo.get_abonos(sale.id):
-                raise BusinessError("This sale already has abonos registered — its payment lines can't be replaced")
+            if abonado:
+                raise BusinessError("Esta venta ya tiene abonos, así que no puedes cambiar su forma de pago")
             _methods, payment_display, status = await self._resolve_payments(
                 company_id, data.payments, sale.total, sale.customer_id
             )
-            payments = [
-                SalePayment(sale_id=sale.id, payment_method_id=p.payment_method_id, amount=p.amount)
-                for p in data.payments
-            ]
-            await self.repo.replace_payments(sale.id, payments)
+            await self.repo.replace_payments(
+                sale.id,
+                [
+                    SalePayment(sale_id=sale.id, payment_method_id=p.payment_method_id, amount=p.amount)
+                    for p in data.payments
+                ],
+            )
             sale.payment_method = payment_display
             # A credit sale that just became one needs a deadline; one that
             # stopped being credit sheds it.
             if status == SaleStatus.PENDIENTE and old_status not in OPEN_STATUSES:
-                company = await self.accounts_repo.get_company(company_id)
-                assert company is not None
-                sale.due_date = datetime.now(timezone.utc) + timedelta(days=company.credit_days)
+                sale.due_date = await self._credit_due_date(company_id)
             elif status == SaleStatus.PAGADO:
                 sale.due_date = None
             sale.status = status
+        elif sale.total != old_total:
+            await self._follow_new_total(company_id, sale, old_total, abonado)
 
         # One receivable adjustment covering both edits: the delta between
         # what this sale contributed to Customer.saldo before (old open →
         # old total minus abonos, else 0) and after. Line edits on an open
         # sale move saldo by the total change; credit→paid removes it; paid
         # →credit adds it.
-        abonado = await self._abonado(sale.id)
-        before = round(old_total - abonado, 2) if old_status in OPEN_STATUSES else 0.0
-        after = round(sale.total - abonado, 2) if sale.status in OPEN_STATUSES else 0.0
+        before = money(old_total - abonado) if old_status in OPEN_STATUSES else 0.0
+        after = money(sale.total - abonado) if sale.status in OPEN_STATUSES else 0.0
         await self._adjust_saldo(company_id, sale.customer_id, after - before)
 
         return await self.repo.update(sale)
 
+    async def _follow_new_total(self, company_id: str, sale: Sale, old_total: float, abonado: float) -> None:
+        """The items changed and nobody said how the new total is paid. With a
+        single method the answer is obvious (all of it, the same way). With
+        several it isn't, and guessing would put money in the wrong place."""
+        payments = await self.repo.get_payments(sale.id)
+        if len(payments) > 1:
+            raise BusinessError(
+                f"El total pasó de {pesos(old_total)} a {pesos(sale.total)} y esta venta se pagó con varias formas "
+                "de pago: indica cuánto corresponde a cada una"
+            )
+        if payments:
+            payments[0].amount = sale.total
+            if old_total < 0.01:
+                # It was a gift (paid by definition) and now costs something.
+                method = await self.payment_method_repo.get_by_id(company_id, payments[0].payment_method_id)
+                if method and method.is_credit:
+                    if sale.customer_id is None:
+                        raise BusinessError("Para vender a crédito tienes que elegir un cliente")
+                    sale.status = SaleStatus.PENDIENTE
+                    sale.due_date = await self._credit_due_date(company_id)
+        if sale.status in OPEN_STATUSES and sale.total - abonado <= 0.01:
+            sale.status = SaleStatus.PAGADO
+
     async def delete_sale(self, company_id: str, code: str) -> None:
+        await self.repo.lock(company_id)
         sale = await self.get_sale(company_id, code)
 
         lines = await self.repo.get_lines(sale.id)
-        for line in lines:
-            await self.inventory_service.reverse_sale(
-                company_id=company_id, product_id=line.product_id, qty=line.qty, sale_id=sale.id
-            )
+        await self.inventory_service.reverse_sale(
+            company_id,
+            sale.id,
+            [(line.product_id, line.qty) for line in lines],
+            notes="Reversión por eliminación de venta",
+        )
 
         ledger_entry = await self.ledger_repo.get_by_reference(company_id, sale.id, "sale")
         if ledger_entry:
-            await self.ledger_repo.delete(ledger_entry)
+            await self.ledger_repo.delete(ledger_entry, commit=False)
 
         # An open credit sale stops being owed when it stops existing.
         if sale.status in OPEN_STATUSES:
-            remaining = round(sale.total - await self._abonado(sale.id), 2)
+            remaining = money(sale.total - await self._abonado(sale.id))
             await self._adjust_saldo(company_id, sale.customer_id, -remaining)
 
         await self.repo.delete_abonos(sale.id)
         await self.repo.replace_lines(sale.id, [])
         await self.repo.replace_payments(sale.id, [])
-        await self.repo.delete(sale)
+        await self.repo.delete(sale)  # commits everything above with it
 
 
 class PaymentMethodService:
@@ -486,7 +550,7 @@ class PaymentMethodService:
     async def create_method(self, company_id: str, data: PaymentMethodCreate) -> PaymentMethodConfig:
         existing = await self.repo.get_all(company_id)
         if any(m.name.lower() == data.name.lower() for m in existing):
-            raise ConflictError(f"Payment method '{data.name}' already exists")
+            raise ConflictError(f"Ya existe la forma de pago '{data.name}'")
         return await self.repo.create(PaymentMethodConfig(company_id=company_id, name=data.name, is_credit=data.is_credit))
 
     async def update_method(self, company_id: str, id: str, data: PaymentMethodUpdate) -> PaymentMethodConfig:

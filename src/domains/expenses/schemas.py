@@ -1,6 +1,8 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from src.shared.types import PositiveQty
 
 
 class ExpenseAccountRead(BaseModel):
@@ -28,17 +30,17 @@ class ExpenseAccountUpdate(BaseModel):
 
 
 class GastoCreate(BaseModel):
-    concept: str
+    concept: str = Field(max_length=300)
     account_id: str
-    amount: float
+    amount: PositiveQty
     # Optional; defaults to now on the server.
     date: datetime | None = None
 
 
 class GastoUpdate(BaseModel):
-    concept: str | None = None
+    concept: str | None = Field(default=None, max_length=300)
     account_id: str | None = None
-    amount: float | None = None
+    amount: PositiveQty | None = None
     date: datetime | None = None
 
 

@@ -1,3 +1,5 @@
+from datetime import date, datetime
+
 from pydantic import BaseModel
 
 
@@ -46,8 +48,10 @@ class TopProduct(BaseModel):
     product_id: str
     sku: str
     name: str
+    unit: str
     qty_sold: float
     revenue: float
+    profit: float
 
 
 class DashboardCharts(BaseModel):
@@ -58,3 +62,97 @@ class DashboardCharts(BaseModel):
 
     cashflow: list[CashflowMonth]  # 6 buckets, oldest first, zero-filled
     top_products: list[TopProduct]  # by revenue, last 30 days, max 5
+
+
+class PeriodRead(BaseModel):
+    first: date
+    last: date
+    # The period the totals are compared with.
+    previous_first: date
+    previous_last: date
+    # True while the period is still running: `previous_last` is counted only
+    # up to this same time of day.
+    previous_partial: bool
+    granularity: str  # "hour" | "day" | "week" | "month"
+    timezone: str
+
+
+class PeriodTotals(BaseModel):
+    sales_total: float  # what customers were charged, tax included
+    sales_count: int
+    avg_ticket: float
+    units_sold: float
+    cost_of_sales: float
+    gross_profit: float  # sales before tax and after discount, minus their cost
+    margin_pct: float | None  # None when nothing was sold
+    expenses: float
+    purchases: float
+    net_profit: float  # gross_profit - expenses
+
+
+class SeriesPoint(BaseModel):
+    start: str  # local "2026-03-01", or "2026-03-01T14:00" when hourly
+    sales: float
+    sales_count: int
+    gross_profit: float
+    outflow: float
+
+
+class PaymentMethodTotal(BaseModel):
+    name: str
+    is_credit: bool
+    amount: float
+    sales_count: int
+
+
+class TopCustomer(BaseModel):
+    customer_id: str
+    code: str
+    name: str
+    total: float
+    sales_count: int
+
+
+class RecentSale(BaseModel):
+    code: str
+    customer_name: str | None  # None = walk-in sale
+    date: datetime
+    payment_method: str
+    status: str
+    total: float
+
+
+class CriticalProduct(BaseModel):
+    sku: str
+    name: str
+    unit: str
+    stock_qty: float
+    min_stock: float
+
+
+class Snapshot(BaseModel):
+    """As of now, whatever the selected period."""
+
+    receivables: float
+    receivables_overdue: float
+    overdue_count: int
+    open_purchases_total: float
+    open_purchases_count: int
+    critical_stock_count: int
+    inventory_value: float  # stock x cost
+    pending_alerts: int
+
+
+class DashboardOverview(BaseModel):
+    period: PeriodRead
+    margin_basis: str
+    totals: PeriodTotals
+    previous: PeriodTotals
+    series: list[SeriesPoint]
+    outflow_breakdown: list[OutflowSegment]
+    payment_methods: list[PaymentMethodTotal]
+    top_products: list[TopProduct]
+    top_customers: list[TopCustomer]
+    recent_sales: list[RecentSale]
+    critical_products: list[CriticalProduct]
+    snapshot: Snapshot

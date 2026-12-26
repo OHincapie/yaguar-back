@@ -40,12 +40,23 @@ class ProductService:
             raise NotFoundError("Product", sku)
         return product
 
+    async def _check_references(self, company_id: str, category_id: str | None, supplier_id: str | None) -> None:
+        if category_id is not None and not await self.repo.get_category(company_id, category_id):
+            raise BusinessError("Esa categoría no existe")
+        if supplier_id is not None and not await self.repo.supplier_exists(company_id, supplier_id):
+            raise BusinessError("Ese proveedor no existe")
+
     async def create_product(self, company_id: str, data: ProductCreate) -> Product:
+        await self._check_references(company_id, data.category_id, data.supplier_id)
+        # Checked before creating anything: a bad component used to leave the
+        # product behind as a kit with nothing in it.
+        await self._check_components(company_id, None, data.components or [])
+
         sku = (data.sku or "").strip().upper()
         if sku:
             existing = await self.repo.get_by_sku(company_id, sku)
             if existing:
-                raise ConflictError(f"Product with SKU '{sku}' already exists")
+                raise ConflictError(f"Ya existe un producto con el SKU '{sku}'")
         else:
             # SKU is optional: plenty of small shops don't run their own coding
             # scheme and typing one is friction on the most-used form in the
@@ -62,8 +73,12 @@ class ProductService:
 
     async def update_product(self, company_id: str, sku: str, data: ProductUpdate) -> Product:
         product = await self.get_product(company_id, sku)
-        for field, value in data.model_dump(exclude_unset=True).items():
-            setattr(product, field, value)
+        changes = data.model_dump(exclude_unset=True)
+        await self._check_references(company_id, changes.get("category_id"), changes.get("supplier_id"))
+        for field, value in changes.items():
+            # Only the supplier can be cleared; null means "no change" elsewhere.
+            if value is not None or field == "supplier_id":
+                setattr(product, field, value)
         return await self.repo.update(product)
 
     async def delete_product(self, company_id: str, sku: str) -> str:
@@ -209,9 +224,10 @@ class ProductService:
     async def get_components(self, company_id: str, sku: str) -> list[ProductComponentRead]:
         product = await self.get_product(company_id, sku)
         rows = await self.repo.get_components(company_id, product.id)
+        components = await self.repo.get_by_ids(company_id, [row.component_product_id for row in rows])
         result = []
         for row in rows:
-            component = await self.repo.get_by_id(company_id, row.component_product_id)
+            component = components.get(row.component_product_id)
             if component:
                 result.append(
                     ProductComponentRead(
@@ -230,18 +246,23 @@ class ProductService:
         await self._set_components(company_id, product, items)
         return await self.get_components(company_id, sku)
 
-    async def _set_components(self, company_id: str, product: Product, items: list[ProductComponentItem]) -> None:
+    async def _check_components(
+        self, company_id: str, product: Product | None, items: list[ProductComponentItem]
+    ) -> None:
+        if not items:
+            return
+        components = await self.repo.get_by_ids(company_id, [item.component_product_id for item in items])
         for item in items:
-            if item.component_product_id == product.id:
-                raise BusinessError("A product cannot be a component of itself")
-            component = await self.repo.get_by_id(company_id, item.component_product_id)
-            if not component:
-                raise NotFoundError("Product", item.component_product_id)
+            if product is not None and item.component_product_id == product.id:
+                raise BusinessError("Un kit no puede contenerse a sí mismo")
+            component = components.get(item.component_product_id)
+            if component is None:
+                raise BusinessError("Uno de los componentes del kit no existe")
             if component.is_bundle:
-                raise BusinessError(
-                    f"'{component.sku}' is itself a kit — a kit can only be made of base products"
-                )
+                raise BusinessError(f"'{component.name}' ya es un kit: un kit solo puede tener productos normales")
 
+    async def _set_components(self, company_id: str, product: Product, items: list[ProductComponentItem]) -> None:
+        await self._check_components(company_id, product, items)
         await self.repo.replace_components(
             company_id, product.id, [(i.component_product_id, i.qty) for i in items]
         )

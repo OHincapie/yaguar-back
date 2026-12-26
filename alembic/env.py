@@ -7,12 +7,15 @@ from sqlmodel import SQLModel
 
 from src.domains.accounts.models import Company, User, UserCompany  # noqa: F401
 from src.domains.agents.models import AgentAlert, AgentConfig, PendingAgentTrigger  # noqa: F401
+from src.domains.ai_usage.models import AiUsageEvent  # noqa: F401
+from src.domains.chat.models import ChatConversation, ChatMessage  # noqa: F401
 from src.domains.customers.models import Customer  # noqa: F401
+from src.domains.expenses.models import ExpenseAccount  # noqa: F401
 from src.domains.inventory.models import InventoryLevel, InventoryMovement  # noqa: F401
 from src.domains.ledger.models import LedgerEntry  # noqa: F401
 from src.domains.products.models import Category, Product, ProductComponent  # noqa: F401
 from src.domains.purchases.models import Purchase, PurchaseLine  # noqa: F401
-from src.domains.sales.models import Sale, SaleLine  # noqa: F401
+from src.domains.sales.models import PaymentMethodConfig, Sale, SaleAbono, SaleLine, SalePayment  # noqa: F401
 from src.domains.suppliers.models import Supplier  # noqa: F401
 
 config = context.config
