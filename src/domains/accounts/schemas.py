@@ -1,13 +1,18 @@
-from pydantic import BaseModel, EmailStr
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, EmailStr, Field, StringConstraints
 
 from src.domains.accounts.models import CompanyRole
+from src.shared.types import NewPassword, Percentage
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 
 
 class RegisterRequest(BaseModel):
-    company_name: str
-    name: str
+    company_name: Name
+    name: Name
     email: EmailStr
-    password: str
+    password: NewPassword
 
 
 class LoginRequest(BaseModel):
@@ -51,7 +56,7 @@ class MeResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str
-    new_password: str
+    new_password: NewPassword
 
 
 class CompanySettingsRead(BaseModel):
@@ -68,11 +73,11 @@ class CompanySettingsRead(BaseModel):
 
 class CompanySettingsUpdate(BaseModel):
     discount_enabled: bool | None = None
-    discount_pct: float | None = None
+    discount_pct: Percentage | None = None
     tax_enabled: bool | None = None
-    tax_pct: float | None = None
-    credit_days: int | None = None
-    margin_basis: str | None = None
+    tax_pct: Percentage | None = None
+    credit_days: Annotated[int, Field(ge=0, le=365)] | None = None
+    margin_basis: Literal["price", "cost"] | None = None
     business_context: str | None = None
 
 
@@ -86,19 +91,20 @@ class CompanyUserRead(BaseModel):
 
 
 class CompanyUserCreate(BaseModel):
-    name: str
+    name: Name
     email: EmailStr
-    password: str
+    password: NewPassword
     role: CompanyRole = CompanyRole.MEMBER
     modules: list[str] = []
 
 
 class CompanyUserUpdate(BaseModel):
-    name: str | None = None
+    name: Name | None = None
     role: CompanyRole | None = None
     modules: list[str] | None = None
     is_active: bool | None = None
     # Lets an owner/admin reset another user's password directly — there's
     # no "forgot password" email flow in this app, this is the only way a
-    # locked-out user gets back in.
-    password: str | None = None
+    # locked-out user gets back in. Only for people who belong to this company
+    # alone — see AccountsService.update_company_user.
+    password: NewPassword | None = None

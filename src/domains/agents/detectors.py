@@ -27,9 +27,7 @@ from src.domains.agents.prompts import CATEGORY_AUDIT_SYSTEM_PROMPT, CategoryAud
 from src.domains.ai_usage.models import AiUsageEvent
 from src.domains.ai_usage.repository import AiUsageRepository
 from src.domains.customers.repository import CustomerRepository
-from src.domains.inventory.models import MovementType
 from src.domains.inventory.repository import InventoryRepository
-from src.domains.inventory.service import InventoryService
 from src.domains.products.repository import ProductRepository
 from src.domains.purchases.repository import PurchaseRepository
 from src.domains.sales.models import SaleStatus
@@ -41,39 +39,43 @@ STOCKOUT_LOOKBACK_DAYS = 14
 SLOW_MOVING_DAYS = 30
 REORDER_TARGET_MULTIPLE = 2.5  # reorder up to 2.5x the minimum
 SLOW_MOVING_DISCOUNT = 0.15  # suggest a 15% price cut
+MAX_PRODUCTS = 5_000  # same ceiling the frontend lists have
+
+
+async def _supplier_names(company_id: str, session: AsyncSession) -> dict[str, str]:
+    suppliers, _ = await SupplierRepository(session).get_all(company_id, limit=MAX_PRODUCTS)
+    return {s.id: s.name for s in suppliers}
 
 
 async def detect_stock_issues(company_id: str, session: AsyncSession) -> list[dict[str, Any]]:
     product_repo = ProductRepository(session)
-    supplier_repo = SupplierRepository(session)
     inventory_repo = InventoryRepository(session)
-    inventory_service = InventoryService(inventory_repo, product_repo)
 
     candidates: list[dict[str, Any]] = []
     now = datetime.now(timezone.utc)
 
-    # --- 1. Stock at or below the minimum: propose a reorder -----------
-    low_levels, _ = await inventory_service.list_levels(company_id, below_min=True, page=1, page_size=200)
-    for level in low_levels:
-        product = await product_repo.get_by_id(company_id, level.product_id)
-        if not product or product.is_bundle or not product.supplier_id:
-            continue  # a kit has no purchasable stock; no supplier means nobody to order from
+    # Everything is loaded once and matched in memory. Looking up level,
+    # movements and supplier per product meant thousands of round trips on a
+    # real catalog. get_all leaves archived products out.
+    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=MAX_PRODUCTS)
+    levels = await inventory_repo.get_levels_by_product(company_id)
+    recent_outflow = await inventory_repo.outflow_by_product(company_id, now - timedelta(days=STOCKOUT_LOOKBACK_DAYS))
+    last_outflow = await inventory_repo.last_outflow_by_product(company_id)
+    supplier_names = await _supplier_names(company_id, session)
 
-        movements, _ = await inventory_repo.get_movements(
-            company_id,
-            product_id=product.id,
-            type=MovementType.SALIDA,
-            from_date=now - timedelta(days=STOCKOUT_LOOKBACK_DAYS),
-            limit=500,
-        )
-        outflow = sum(-m.qty for m in movements)  # SALIDA is stored negative
-        daily_rate = outflow / STOCKOUT_LOOKBACK_DAYS
+    # --- 1. Stock at or below the minimum: propose a reorder -----------
+    for product in all_products:
+        if product.is_bundle or not product.supplier_id:
+            continue  # a kit has no purchasable stock; no supplier means nobody to order from
+        level = levels.get(product.id)
+        if not level or level.stock_qty > level.min_stock:
+            continue
+
+        daily_rate = recent_outflow.get(product.id, 0.0) / STOCKOUT_LOOKBACK_DAYS
         days_to_stockout = round(level.stock_qty / daily_rate, 1) if daily_rate > 0 else None
 
         target = product.cost  # unit cost for the reorder estimate
         suggested_qty = max(round(level.min_stock * REORDER_TARGET_MULTIPLE - level.stock_qty), level.min_stock or 1)
-
-        supplier = await supplier_repo.get_by_id(company_id, product.supplier_id)
 
         candidates.append(
             {
@@ -85,7 +87,7 @@ async def detect_stock_issues(company_id: str, session: AsyncSession) -> list[di
                 "min_stock": level.min_stock,
                 "days_to_stockout": days_to_stockout,
                 "supplier_id": product.supplier_id,
-                "supplier_name": supplier.name if supplier else "proveedor desconocido",
+                "supplier_name": supplier_names.get(product.supplier_id, "proveedor desconocido"),
                 "unit_cost": target,
                 "suggested_qty": suggested_qty,
                 "total_cost": round(suggested_qty * target, 2),
@@ -93,21 +95,18 @@ async def detect_stock_issues(company_id: str, session: AsyncSession) -> list[di
         )
 
     # --- 2. No sales in a month: propose a price cut to free up capital --
-    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=500)
     for product in all_products:
         if product.is_bundle:
             continue
-        level = await inventory_repo.get_level(company_id, product.id)
+        level = levels.get(product.id)
         if not level or level.stock_qty <= 0:
             continue
 
-        last_sale, _ = await inventory_repo.get_movements(
-            company_id, product_id=product.id, type=MovementType.SALIDA, limit=1
-        )
-        if last_sale and last_sale[0].date >= now - timedelta(days=SLOW_MOVING_DAYS):
+        last_sale = last_outflow.get(product.id)
+        if last_sale and last_sale >= now - timedelta(days=SLOW_MOVING_DAYS):
             continue  # sold recently, not slow-moving
 
-        days_since_last_sale = (now - last_sale[0].date).days if last_sale else None
+        days_since_last_sale = (now - last_sale).days if last_sale else None
         suggested_price = round(product.price * (1 - SLOW_MOVING_DISCOUNT), 2)
         candidates.append(
             {
@@ -148,7 +147,7 @@ async def detect_margin_issues(company_id: str, session: AsyncSession) -> list[d
     target = TARGET_MARGIN[basis]
 
     candidates: list[dict[str, Any]] = []
-    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=500)
+    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=MAX_PRODUCTS)
     for product in all_products:
         if product.is_bundle:
             continue  # a kit's cost is derived from components, not stored
@@ -247,7 +246,6 @@ async def detect_reorder_needs(company_id: str, session: AsyncSession) -> list[d
 
     Pure arithmetic, no LLM — compose() writes the message from these facts."""
     product_repo = ProductRepository(session)
-    supplier_repo = SupplierRepository(session)
     inventory_repo = InventoryRepository(session)
     purchase_repo = PurchaseRepository(session)
     now = datetime.now(timezone.utc)
@@ -256,30 +254,25 @@ async def detect_reorder_needs(company_id: str, session: AsyncSession) -> list[d
     # something that's on its way (avoids re-proposing every sweep while the
     # PO sits in borrador before being received).
     on_order = await purchase_repo.products_with_open_orders(company_id)
+    levels = await inventory_repo.get_levels_by_product(company_id)
+    outflow = await inventory_repo.outflow_by_product(company_id, now - timedelta(days=PURCHASE_LOOKBACK_DAYS))
+    supplier_names = await _supplier_names(company_id, session)
 
     candidates: list[dict[str, Any]] = []
-    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=500)
+    all_products, _ = await product_repo.get_all(company_id, category_id=None, search=None, offset=0, limit=MAX_PRODUCTS)
     for product in all_products:
         if product.is_bundle or not product.supplier_id:
             continue  # kits aren't purchasable; no supplier means nobody to order from
         if product.id in on_order:
             continue  # already ordered, waiting to land
 
-        level = await inventory_repo.get_level(company_id, product.id)
+        level = levels.get(product.id)
         if not level or level.stock_qty <= 0:
             continue  # already out — that's Inti's quiebre, not anticipation
         if level.min_stock and level.stock_qty <= level.min_stock:
             continue  # at/below minimum → Inti's domain, don't double-propose
 
-        movements, _ = await inventory_repo.get_movements(
-            company_id,
-            product_id=product.id,
-            type=MovementType.SALIDA,
-            from_date=now - timedelta(days=PURCHASE_LOOKBACK_DAYS),
-            limit=1000,
-        )
-        outflow = sum(-m.qty for m in movements)  # SALIDA stored negative
-        daily_rate = outflow / PURCHASE_LOOKBACK_DAYS
+        daily_rate = outflow.get(product.id, 0.0) / PURCHASE_LOOKBACK_DAYS
         if daily_rate <= 0:
             continue  # no recent sales velocity — nothing to anticipate
 
@@ -289,7 +282,6 @@ async def detect_reorder_needs(company_id: str, session: AsyncSession) -> list[d
 
         # Order enough to cover ~a month of sales, netting out what's on hand.
         suggested_qty = max(round(daily_rate * REORDER_COVER_DAYS - level.stock_qty), 1)
-        supplier = await supplier_repo.get_by_id(company_id, product.supplier_id)
         candidates.append(
             {
                 "type": "reorden_predictivo",
@@ -300,7 +292,7 @@ async def detect_reorder_needs(company_id: str, session: AsyncSession) -> list[d
                 "daily_rate": round(daily_rate, 2),
                 "days_of_cover": round(days_of_cover, 1),
                 "supplier_id": product.supplier_id,
-                "supplier_name": supplier.name if supplier else "proveedor desconocido",
+                "supplier_name": supplier_names.get(product.supplier_id, "proveedor desconocido"),
                 "unit_cost": product.cost,
                 "suggested_qty": suggested_qty,
                 "total_cost": round(suggested_qty * product.cost, 2),

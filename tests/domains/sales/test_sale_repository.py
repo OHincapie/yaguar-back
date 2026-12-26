@@ -27,7 +27,7 @@ class _AllocationSession:
     async def execute(self, statement, params):
         sql = str(statement)
         assert "pg_advisory_xact_lock" in sql
-        self.locked_company = params["company_id"]
+        self.locked_company = params["key"]
 
     async def exec(self, statement):
         sql = str(statement).lower()

@@ -1,8 +1,12 @@
+from collections.abc import Iterable
+
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import select
+from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.customers.models import Customer, CustomerStatus, CustomerType
+from src.domains.sales.models import Sale, SaleStatus
+from src.shared.db import count_rows
 from src.shared.middleware.errors import ConflictError
 
 
@@ -27,13 +31,25 @@ class CustomerRepository:
         if city:
             query = query.where(Customer.city.ilike(f"%{city}%"))
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # Deterministic key so paging past the first page can't repeat or skip
         # rows — see the same note in the products repository.
         result = await self.session.exec(query.order_by(Customer.code).offset(offset).limit(limit))  # type: ignore
         return result.all(), total
+
+    async def purchases_by_customer(self, company_id: str, ids: Iterable[str]) -> dict[str, tuple[int, float]]:
+        """How many sales each customer has and how much they add up to."""
+        result = await self.session.exec(  # type: ignore
+            select(Sale.customer_id, func.count(), func.sum(Sale.total))
+            .where(
+                Sale.company_id == company_id,
+                Sale.customer_id.in_(list(ids)),  # type: ignore[union-attr]
+                Sale.status != SaleStatus.CANCELADO,
+            )
+            .group_by(Sale.customer_id)
+        )
+        return {customer_id: (count, float(total or 0)) for customer_id, count, total in result.all()}
 
     async def get_by_id(self, company_id: str, id: str) -> Customer | None:
         result = await self.session.exec(  # type: ignore
@@ -69,4 +85,4 @@ class CustomerRepository:
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
-            raise ConflictError(f"Can't delete '{code}' — it has sales tied to it") from exc
+            raise ConflictError(f"No se puede eliminar '{code}': tiene ventas asociadas") from exc

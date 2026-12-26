@@ -24,6 +24,7 @@ dependencies = [
     # extra ships libpq statically linked, so it works out of the box.
     "psycopg[binary]>=3.2",
     "langchain-google-genai>=4.2.6",
+    "tzdata>=2026.2",
 ]
 
 [project.optional-dependencies]
@@ -48,3 +49,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+filterwarnings = [
+    # The placeholder secret used outside production is short on purpose.
+    "ignore::jwt.warnings.InsecureKeyLengthWarning",
+    "ignore:[\\s\\S]*session.exec:DeprecationWarning",
+]

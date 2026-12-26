@@ -3,6 +3,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from src.domains.inventory.models import MovementType
+from src.shared.types import Finite, NonNegative
 
 
 class InventoryLevelRead(BaseModel):
@@ -16,8 +17,8 @@ class InventoryLevelRead(BaseModel):
 
 
 class InventoryAdjust(BaseModel):
-    qty: float = 0.0
-    min_stock: float | None = None
+    qty: Finite = 0.0
+    min_stock: NonNegative | None = None
     notes: str | None = None
 
 

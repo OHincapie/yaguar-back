@@ -41,7 +41,7 @@ class ChatService:
         elif conv.company_id != company_id or conv.user_id != user_id:
             # The id is a client-generated UUID; refuse to let one user write
             # into another user's (or company's) conversation by guessing it.
-            raise ForbiddenError("This conversation belongs to someone else")
+            raise ForbiddenError("Esta conversación es de otra persona")
 
         rows = [{"id": m.id, "role": m.role, "parts": m.parts, "seq": i} for i, m in enumerate(messages)]
         await self.repo.upsert_messages(conversation_id, rows)
@@ -61,7 +61,7 @@ class ChatService:
         if conv is None or conv.company_id != company_id or conv.user_id != user_id:
             # Same 404 whether it doesn't exist or isn't yours — don't leak
             # the existence of another user's conversation.
-            raise NotFoundError("Conversation not found")
+            raise NotFoundError("Conversation", conversation_id)
         messages = await self.repo.list_messages(conversation_id)
         return conv, messages
 
@@ -75,6 +75,6 @@ class ChatService:
     async def get_conversation_any(self, conversation_id: str):
         conv = await self.repo.get_conversation(conversation_id)
         if conv is None:
-            raise NotFoundError("Conversation not found")
+            raise NotFoundError("Conversation", conversation_id)
         messages = await self.repo.list_messages(conversation_id)
         return conv, messages

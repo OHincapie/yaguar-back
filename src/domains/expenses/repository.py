@@ -46,13 +46,16 @@ class ExpenseAccountRepository:
         await self.session.refresh(account)
         return account
 
-    async def seed_defaults(self, company_id: str) -> list[ExpenseAccount]:
+    async def seed_defaults(self, company_id: str, *, commit: bool = True) -> list[ExpenseAccount]:
         accounts = [
             ExpenseAccount(company_id=company_id, name=name, puc_code=code, color=color)
             for name, code, color in DEFAULT_EXPENSE_ACCOUNTS
         ]
         for a in accounts:
             self.session.add(a)
+        if not commit:
+            await self.session.flush()
+            return accounts
         await self.session.commit()
         for a in accounts:
             await self.session.refresh(a)

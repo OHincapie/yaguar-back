@@ -1,15 +1,17 @@
 from datetime import date as Date
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.domains.purchases.models import PurchaseStatus
+from src.shared.types import NonNegative, PositiveQty
 
 
 class PurchaseLineCreate(BaseModel):
     product_id: str
-    qty: float
-    unit_cost: float
+    qty: PositiveQty
+    unit_cost: NonNegative
 
 
 class PurchaseLineRead(BaseModel):
@@ -25,8 +27,8 @@ class PurchaseLineRead(BaseModel):
 class PurchaseCreate(BaseModel):
     supplier_id: str
     eta: Date | None = None
-    notes: str | None = None
-    lines: list[PurchaseLineCreate] = []
+    notes: str | None = Field(default=None, max_length=500)
+    lines: list[PurchaseLineCreate] = Field(min_length=1)
 
 
 class PurchaseStatusUpdate(BaseModel):
@@ -36,11 +38,11 @@ class PurchaseStatusUpdate(BaseModel):
 class PurchaseUpdate(BaseModel):
     supplier_id: str | None = None
     eta: Date | None = None
-    notes: str | None = None
+    notes: str | None = Field(default=None, max_length=500)
     # When provided, replaces the purchase's lines entirely and recalculates
     # total. Only allowed while the purchase hasn't been received/cancelled
     # yet — see PurchaseService.update_purchase.
-    lines: list[PurchaseLineCreate] | None = None
+    lines: Annotated[list[PurchaseLineCreate], Field(min_length=1)] | None = None
 
 
 class PurchaseItemBrief(BaseModel):

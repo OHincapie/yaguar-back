@@ -23,6 +23,7 @@ from src.domains.agents.repository import AgentRepository
 from src.domains.ai_usage.models import AiUsageEvent
 from src.domains.ai_usage.repository import AiUsageRepository
 from src.shared.settings import settings
+from src.shared.types import pesos
 
 
 class AgentState(TypedDict):
@@ -40,6 +41,8 @@ def _checkpointer_conn_string() -> str:
     # AsyncPostgresSaver uses psycopg, not asyncpg — same Neon database,
     # different driver scheme than the rest of the app's SQLAlchemy URL.
     dsn = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    if not settings.database_ssl:
+        return dsn
     return dsn if "sslmode=" in dsn else dsn + ("&" if "?" in dsn else "?") + "sslmode=require"
 
 
@@ -68,7 +71,7 @@ def build_proposal(candidate: dict[str, Any], draft: AlertDraft) -> dict[str, An
             {"k": "Stock actual", "v": f"{candidate['stock_qty']:g} und"},
             {"k": "Punto mínimo", "v": f"{candidate['min_stock']:g} und"},
             {"k": "Sugerido", "v": f"{candidate['suggested_qty']:g} und"},
-            {"k": "Costo OC", "v": f"${candidate['total_cost']:,.2f}"},
+            {"k": "Costo OC", "v": f"{pesos(candidate['total_cost'])}"},
         ]
     elif candidate["type"] == "reorden_predictivo":
         action = {
@@ -90,7 +93,7 @@ def build_proposal(candidate: dict[str, Any], draft: AlertDraft) -> dict[str, An
             {"k": "Venta diaria", "v": f"{candidate['daily_rate']:g} und"},
             {"k": "Cobertura", "v": f"{candidate['days_of_cover']:g} días"},
             {"k": "Sugerido", "v": f"{candidate['suggested_qty']:g} und"},
-            {"k": "Costo OC", "v": f"${candidate['total_cost']:,.2f}"},
+            {"k": "Costo OC", "v": f"{pesos(candidate['total_cost'])}"},
         ]
     elif candidate["type"] == "baja_rotacion":
         action = {
@@ -111,9 +114,9 @@ def build_proposal(candidate: dict[str, Any], draft: AlertDraft) -> dict[str, An
         days = candidate["days_since_last_sale"]
         context = [
             {"k": "Sin venta", "v": f"{days} días" if days is not None else "nunca"},
-            {"k": "Capital", "v": f"${candidate['stock_value']:,.2f}"},
-            {"k": "Precio actual", "v": f"${candidate['current_price']:,.2f}"},
-            {"k": "Precio sugerido", "v": f"${candidate['suggested_price']:,.2f}"},
+            {"k": "Capital", "v": f"{pesos(candidate['stock_value'])}"},
+            {"k": "Precio actual", "v": f"{pesos(candidate['current_price'])}"},
+            {"k": "Precio sugerido", "v": f"{pesos(candidate['suggested_price'])}"},
         ]
     elif candidate["type"] in ("margen_negativo", "margen_bajo"):
         action = {
@@ -128,9 +131,9 @@ def build_proposal(candidate: dict[str, Any], draft: AlertDraft) -> dict[str, An
         auto_amount = None
         context = [
             {"k": "Margen actual", "v": f"{candidate['margin_pct']}%"},
-            {"k": "Costo", "v": f"${candidate['cost']:,.2f}"},
-            {"k": "Precio actual", "v": f"${candidate['current_price']:,.2f}"},
-            {"k": "Precio sugerido", "v": f"${candidate['suggested_price']:,.2f}"},
+            {"k": "Costo", "v": f"{pesos(candidate['cost'])}"},
+            {"k": "Precio actual", "v": f"{pesos(candidate['current_price'])}"},
+            {"k": "Precio sugerido", "v": f"{pesos(candidate['suggested_price'])}"},
             {"k": "Margen sugerido", "v": f"{candidate['suggested_margin_pct']}%"},
         ]
     elif candidate["type"] == "cobro_vencido":
@@ -145,8 +148,8 @@ def build_proposal(candidate: dict[str, Any], draft: AlertDraft) -> dict[str, An
         context = [
             {"k": "Cliente", "v": candidate["customer_name"]},
             {"k": "Vencido hace", "v": f"{candidate['days_overdue']} días"},
-            {"k": "Saldo", "v": f"${candidate['saldo']:,.2f}"},
-            {"k": "Total", "v": f"${candidate['total']:,.2f}"},
+            {"k": "Saldo", "v": f"{pesos(candidate['saldo'])}"},
+            {"k": "Total", "v": f"{pesos(candidate['total'])}"},
         ]
     elif candidate["type"] == "categoria_incorrecta":
         action = {
@@ -263,6 +266,11 @@ def _build_graph(session: AsyncSession, checkpointer):
             alert.status = "auto_applied" if alert.status == "auto_applied" else "approved"
             alert.result = result
         except Exception as exc:  # noqa: BLE001 — surfaced to the user via the alert, not raised
+            # The action may have staged part of its writes before failing;
+            # without the rollback, saving the alert would commit them too.
+            await session.rollback()
+            alert = await repo.get_alert(state["company_id"], state["alert_id"])  # type: ignore[arg-type]
+            assert alert is not None
             alert.status = "failed"
             alert.result = {"error": str(exc)}
         alert.resolved_at = now

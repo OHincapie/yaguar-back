@@ -3,6 +3,7 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.suppliers.models import Supplier, SupplierStatus
+from src.shared.db import count_rows
 from src.shared.middleware.errors import ConflictError
 
 
@@ -17,8 +18,7 @@ class SupplierRepository:
         if status:
             query = query.where(Supplier.status == status)
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # Deterministic key so paging past the first page can't repeat or skip
         # rows — see the same note in the products repository.
@@ -56,4 +56,4 @@ class SupplierRepository:
             await self.session.commit()
         except IntegrityError as exc:
             await self.session.rollback()
-            raise ConflictError(f"Can't delete '{code}' — it has products or purchases tied to it") from exc
+            raise ConflictError(f"No se puede eliminar '{code}': tiene productos o compras asociados") from exc

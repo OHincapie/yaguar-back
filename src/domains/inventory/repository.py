@@ -1,9 +1,10 @@
 from datetime import datetime, timezone
 
-from sqlmodel import select
+from sqlmodel import func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.domains.inventory.models import InventoryLevel, InventoryMovement, MovementType
+from src.shared.db import count_rows
 
 
 class InventoryRepository:
@@ -25,14 +26,58 @@ class InventoryRepository:
         if below_min:
             query = query.where(InventoryLevel.stock_qty <= InventoryLevel.min_stock)
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
         # Deterministic key: list_levels slices this in Python for paging, and
         # each page is a separate request that re-runs this query — an unordered
         # result could hand the caller a different slice each time.
         result = await self.session.exec(query.order_by(InventoryLevel.product_id).offset(offset).limit(limit))  # type: ignore
         return result.all(), total
+
+    async def get_levels_by_product(self, company_id: str) -> dict[str, InventoryLevel]:
+        """Every real level of the company, keyed by product id."""
+        result = await self.session.exec(  # type: ignore
+            select(InventoryLevel)
+            .where(InventoryLevel.company_id == company_id)
+            .order_by(InventoryLevel.product_id)
+        )
+        return {level.product_id: level for level in result.all()}
+
+    async def net_by_product(
+        self, company_id: str, reference_id: str, reference_types: tuple[str, ...]
+    ) -> dict[str, float]:
+        """What one document has moved so far, per product (negative = out)."""
+        result = await self.session.exec(  # type: ignore
+            select(InventoryMovement.product_id, func.sum(InventoryMovement.qty))
+            .where(
+                InventoryMovement.company_id == company_id,
+                InventoryMovement.reference_id == reference_id,
+                InventoryMovement.reference_type.in_(reference_types),  # type: ignore[union-attr]
+            )
+            .group_by(InventoryMovement.product_id)
+        )
+        return {product_id: float(qty) for product_id, qty in result.all()}
+
+    async def outflow_by_product(self, company_id: str, since: datetime) -> dict[str, float]:
+        """Units that left stock since `since`, per product (positive)."""
+        result = await self.session.exec(  # type: ignore
+            select(InventoryMovement.product_id, func.sum(-InventoryMovement.qty))
+            .where(
+                InventoryMovement.company_id == company_id,
+                InventoryMovement.type == MovementType.SALIDA,
+                InventoryMovement.date >= since,
+            )
+            .group_by(InventoryMovement.product_id)
+        )
+        return {product_id: float(qty) for product_id, qty in result.all()}
+
+    async def last_outflow_by_product(self, company_id: str) -> dict[str, datetime]:
+        result = await self.session.exec(  # type: ignore
+            select(InventoryMovement.product_id, func.max(InventoryMovement.date))
+            .where(InventoryMovement.company_id == company_id, InventoryMovement.type == MovementType.SALIDA)
+            .group_by(InventoryMovement.product_id)
+        )
+        return {product_id: last for product_id, last in result.all()}
 
     async def upsert_level(
         self,
@@ -49,7 +94,9 @@ class InventoryRepository:
                 company_id=company_id, product_id=product_id, stock_qty=qty_delta, min_stock=min_stock or 0.0
             )
         else:
-            level.stock_qty += qty_delta
+            # 0.1 + 0.2 - 0.3 isn't 0 in floating point: without rounding, a
+            # product sold down to nothing could keep 0.00000000000000005 units.
+            level.stock_qty = round(level.stock_qty + qty_delta, 6)
             if min_stock is not None:
                 level.min_stock = min_stock
             level.last_updated = datetime.now(timezone.utc)
@@ -59,24 +106,6 @@ class InventoryRepository:
             await self.session.refresh(level)
         else:
             await self.session.flush()
-        return level
-
-    async def set_level(
-        self, company_id: str, product_id: str, stock_qty: float, min_stock: float | None = None
-    ) -> InventoryLevel:
-        level = await self.get_level(company_id, product_id)
-        if level is None:
-            level = InventoryLevel(
-                company_id=company_id, product_id=product_id, stock_qty=stock_qty, min_stock=min_stock or 0.0
-            )
-        else:
-            level.stock_qty = stock_qty
-            if min_stock is not None:
-                level.min_stock = min_stock
-            level.last_updated = datetime.now(timezone.utc)
-        self.session.add(level)
-        await self.session.commit()
-        await self.session.refresh(level)
         return level
 
     async def add_movement(
@@ -128,8 +157,7 @@ class InventoryRepository:
         if to_date:
             query = query.where(InventoryMovement.date <= to_date)
 
-        count_result = await self.session.exec(query)  # type: ignore
-        total = len(count_result.all())
+        total = await count_rows(self.session, query)
 
-        result = await self.session.exec(query.order_by(InventoryMovement.date.desc()).offset(offset).limit(limit))  # type: ignore
+        result = await self.session.exec(query.order_by(InventoryMovement.date.desc(), InventoryMovement.id.desc()).offset(offset).limit(limit))  # type: ignore
         return result.all(), total

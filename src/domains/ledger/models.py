@@ -19,6 +19,15 @@ class LedgerType(StrEnum):
     OUT = "out"
 
 
+def calendar_noon(moment: datetime) -> datetime:
+    """A date picked in a form ("the expense was on the 5th") has no time. When
+    one is stored as midnight UTC it reads as the evening of the 4th anywhere in
+    the Americas; at noon UTC it stays on the 5th from UTC-12 to UTC+11."""
+    utc = moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+    utc = utc.astimezone(timezone.utc)
+    return utc.replace(hour=12) if (utc.hour, utc.minute, utc.second, utc.microsecond) == (0, 0, 0, 0) else utc
+
+
 class LedgerEntry(SQLModel, table=True):
     __tablename__ = "ledger_entries"
 
